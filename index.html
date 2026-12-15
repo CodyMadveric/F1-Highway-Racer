@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>3D Voxel F1 Highway Drift Racer</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+    html, body { width: 100%; height: 100%; background: #070a10; color: #fff; font-family: system-ui, sans-serif; overflow: hidden; }
+    canvas { display: block; width: 100vw; height: 100vh; }
+    #hud { position: fixed; top: 14px; left: 16px; right: 16px; display: flex; justify-content: space-between; pointer-events: none; z-index: 10; }
+    .card { background: rgba(10, 15, 28, 0.82); border: 1px solid rgba(255, 255, 255, 0.22); border-radius: 8px; padding: 8px 14px; }
+    .lbl { font-size: 11px; font-weight: 700; color: #94a3b8; letter-spacing: 1px; }
+    .val { font-size: 26px; font-weight: 800; }
+    #exit-sign { position: fixed; top: 92px; left: 50%; transform: translateX(-50%); background: #065f46; border: 3px solid #fff; border-radius: 6px; padding: 8px 18px; font-weight: 800; display: none; z-index: 11; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.6); }
+    #msg { position: fixed; top: 142px; left: 50%; transform: translateX(-50%); font-size: 26px; font-weight: 900; color: #facc15; text-shadow: 0 3px 10px #000; pointer-events: none; z-index: 12; }
+    #bar { position: fixed; bottom: 14px; right: 16px; display: flex; gap: 8px; z-index: 15; }
+    .btn { background: rgba(15, 23, 42, 0.88); color: #fff; border: 1px solid rgba(255, 255, 255, 0.3); border-radius: 6px; padding: 8px 12px; font-weight: 700; cursor: pointer; }
+    #overlay { position: fixed; inset: 0; background: rgba(7, 11, 20, 0.86); display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 24px; z-index: 30; }
+    #overlay h1 { font-size: clamp(30px, 5vw, 52px); font-weight: 900; color: #ef4444; margin-bottom: 12px; }
+    #overlay p { max-width: 660px; font-size: 15px; line-height: 1.6; color: #e2e8f0; margin-bottom: 22px; }
+    #play { background: #ef4444; color: #fff; border: none; border-radius: 8px; padding: 14px 36px; font-size: 20px; font-weight: 800; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <canvas id="gl"></canvas>
+  <div id="hud">
+    <div class="card">
+      <div class="lbl">SCORE</div>
+      <div class="val" id="s-score">0</div>
+      <div class="lbl" id="s-mult" style="color:#facc15">1.0x TIER 1</div>
+    </div>
+    <div class="card" style="text-align:center">
+      <div class="lbl" id="s-route">ROUTE 1: SUNCOAST HWY</div>
+      <div class="val" id="s-speed">0 MPH</div>
+      <div class="lbl" id="s-draft" style="color:#38bdf8">SLIPSTREAM: 0%</div>
+    </div>
+    <div class="card" style="text-align:right">
+      <div class="lbl">BEST</div>
+      <div class="val" id="s-best">0</div>
+      <div class="lbl" id="s-combo" style="color:#fb923c">COMBO x1</div>
+    </div>
+  </div>
+  <div id="exit-sign"></div>
+  <div id="msg"></div>
+  <div id="bar">
+    <button class="btn" id="cam-btn">CAM: CHASE</button>
+    <button class="btn" id="sfx-btn">SFX: ON</button>
+  </div>
+  <div id="overlay">
+    <h1>3D VOXEL F1 HIGHWAY DRIFT</h1>
+    <p>
+      <b>A / D or Left / Right:</b> Steer &amp; Drift through turns &amp; straightaways (Barrel Roll + Air Steer in air)<br>
+      <b>W / S or Up / Down:</b> Gas / Brake (Front &amp; Back Flips in air)<br>
+      Draft <b>Semi Trucks</b> &amp; <b>School Buses</b> &bull; Dodge <b>Stopped School Buses</b> &bull; Climb elevated viaducts over <b>Underpass Highways</b> &bull; Curve onto <b>Off-Ramps</b> to join cross-highways!
+    </p>
+    <button id="play">IGNITION / PLAY</button>
+  </div>
+  <script src="render.js"></script>
+  <script src="game.js"></script>
+</body>
+</html>
