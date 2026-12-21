@@ -337,21 +337,33 @@ function update(dt) {
   const roadY = poseNow.y;
   const rPitch = -roadSlope(st.s) * 1.45;
   const slp = (poseNow.y - poseOld.y) / Math.max(0.01, st.s - oldS);
-  const baseYNow = splineEvents.length ? splineEvents[splineEvents.length - 1].y1 : 0;
+   const ds = Math.max(0.01, st.s - oldS);
+  const roadVy = Math.max(-25, Math.min(16, ((roadY - poseOld.y) / ds) * (st.speed * 0.54)));
 
   if (!st.air) {
-    st.y = roadY;
-    st.pitch += (rPitch - st.pitch) * Math.min(1, dt * 16);
-    st.roll += (0 - st.roll) * Math.min(1, dt * 12);
-    if (!st.onRampBranch && (poseOld.y - baseYNow) > 14 && slp < -0.04 && st.speed > 160) {
+    // Carry upward momentum slightly over rounded crests while snapping down into dips
+    if (roadVy > st.vy) {
+      st.vy = roadVy;
+    } else {
+      st.vy = Math.max(roadVy, st.vy - 28 * dt);
+    }
+
+    if (!st.onRampBranch && st.vy > roadVy + 0.65 && st.speed > 145) {
       st.air = true;
-      st.vy = st.speed * 0.11;
+      st.vy = Math.min(st.vy, 14.0);
+      st.y += st.vy * dt;
       st.flipS = 0;
       st.rollS = 0;
-      sfx(340, 0.25, 'triangle', 0.09);
-      toast('OVERPASS CREST LAUNCH!', '#38bdf8');
+      toast('CREST AIRTIME!', '#38bdf8');
+    } else {
+      st.y = roadY;
+      st.pitch += (rPitch - st.pitch) * Math.min(1, dt * 16);
+      st.roll += (0 - st.roll) * Math.min(1, dt * 12);
     }
   } else {
+
+
+
     st.vy -= 28 * dt;
     st.y += st.vy * dt;
     st.pitch += pIn * 5.6 * dt;
@@ -379,18 +391,23 @@ function update(dt) {
       }
       st.pitch = rPitch;
       st.roll = 0;
+st.vy = roadVy;
     }
   }
 
   st.camTheta += (poseNow.theta - st.camTheta) * Math.min(1, dt * 8.5);
 
   if (!st.air) {
-    st.steer += (sIn - st.steer) * Math.min(1, dt * 5.5);
-    const cPull = st.onRampBranch ? 0 : roadCurvature(st.s) * (st.speed * 0.42);
-    st.vlat += (st.steer * 22.5 - cPull) * dt * 2.4;
-    st.vlat *= Math.pow(0.15, dt);
+    st.steer += (sIn - st.steer) * Math.min(1, dt * 6.5);
+    const fwdSpeed = st.speed * 0.54;
+    const roadTurnRate = st.onRampBranch ? 0 : roadCurvature(st.s) * fwdSpeed;
+    // Subtract road turn rate from vlat so the car continues straight in world space until steered
+    st.vlat -= roadTurnRate * fwdSpeed * dt;
+    st.vlat += st.steer * 58.0 * dt;
+    st.vlat *= Math.pow(0.18, dt);
     st.lat += st.vlat * dt;
     st.drift = st.steer * 0.45 - st.vlat * 0.025;
+
 
     if (Math.abs(st.drift) > 0.22 && st.speed > 85) {
       st.score += Math.abs(st.drift) * 45 * dt * rt.mult * st.combo;

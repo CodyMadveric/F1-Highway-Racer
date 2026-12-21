@@ -220,7 +220,8 @@ function renderScene() {
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
   const p0 = roadPose(camS);
-  const carHeading = p0.theta + (st ? st.drift * 0.65 : 0);
+ const velAngle = st ? Math.atan2(st.vlat, Math.max(15, st.speed * 0.54)) : 0;
+const carHeading = p0.theta + velAngle + (st ? st.steer * 0.18 : 0);
   // Screen-Left (+lat) is +X when theta=0; rotating +X by ry=theta gives (cos(theta), -sin(theta))
   const leftX = Math.cos(p0.theta), leftZ = -Math.sin(p0.theta);
 
