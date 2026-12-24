@@ -72,103 +72,197 @@ const ss = (a, b, x) => {
   return t * t * (3 - 2 * t);
 };
 
-// True 2D world spline architecture
-const SPLINE_STEP = 4.5;
-let splineCache = [{ s: 0, x: 0, y: 0, z: 0, theta: 0 }];
-let splineEvents = [];
+// Connected 3D Road Graph Architecture (True Open-World Interchanges)
+const SEG_STEP = 4.5;
+const RAMP_R = 175.0;
+const RAMP_ARC_LEN = RAMP_R * (Math.PI * 0.5);
+let roadSegments = [];
+let nextSegId = 1;
 
-function resetSpline() {
-  splineCache = [{ s: 0, x: 0, y: 0, z: 0, theta: 0 }];
-  splineEvents = [];
+function createSegment({ pts, routeIdx, kind = 'highway', exitDir = 0, parentSeg = null, branchDist = 0 }) {
+  const seg = {
+    id: nextSegId++,
+    pts,
+    len: (pts.length - 1) * SEG_STEP,
+    routeIdx,
+    kind, // 'highway' | 'ramp'
+    exitDir,
+    parentSeg,
+    branchDist,
+    next: [],
+    branches: [], // { startDist, seg, dir }
+    expanded: false
+  };
+  roadSegments.push(seg);
+  return seg;
 }
 
-function getSplineTargetState(s) {
-  let baseTheta = 0, baseY = 0, flatMask = 1;
-  for (const ev of splineEvents) {
-    if (s >= ev.s1) {
-      baseTheta = ev.th1;
-      baseY = ev.y1;
-      flatMask = Math.min(flatMask, ss(ev.s1 + 420, ev.s1 + 650, s));
-    } else if (s > ev.s0) {
-      const p = (s - ev.s0) / (ev.s1 - ev.s0);
-      baseTheta = ev.th0 + p * (ev.th1 - ev.th0);
-      const u = Math.min(1, p / ev.joinFrac);
-      baseY = ev.y0 + ss(0, 1, u) * (ev.y1 - ev.y0);
-      flatMask = 0;
-    } else if (s > ev.s0 - 240) {
-      flatMask = Math.min(flatMask, ss(ev.s0 - 120, ev.s0 - 240, s));
-    }
-  }
-  if (st && st.exitOpen && !st.onRampBranch) {
-    const dExit = Math.abs(s - (st.nextExit - 125));
-    flatMask = Math.min(flatMask, ss(165, 275, dExit));
-  }
-  const env = ss(0.15, 0.42, Math.sin(s * 0.0014) + 0.25 * Math.cos(s * 0.00065));
-  const cScale = ROUTES[st ? st.route : 0].curve;
-  const bend = flatMask * env * (Math.sin(s * 0.0048) * 0.42 + Math.cos(s * 0.0021) * 0.30) * cScale;
-  const hSin = Math.sin(s * 0.0042);
-  const hill = flatMask * (hSin > 0.15 ? Math.pow((hSin - 0.15) / 0.85, 1.35) * 28 : 0);
-  return { theta: baseTheta + bend, y: baseY + hill };
-}
-
-function ensureSplineUpTo(targetS) {
-  while (splineCache[splineCache.length - 1].s < targetS + 800) {
-    const prev = splineCache[splineCache.length - 1];
-    const ns = prev.s + SPLINE_STEP;
-    const mid = getSplineTargetState(prev.s + SPLINE_STEP * 0.5);
-    const end = getSplineTargetState(ns);
-    splineCache.push({
-      s: ns,
-      x: prev.x + Math.sin(mid.theta) * SPLINE_STEP,
-      y: end.y,
-      z: prev.z + Math.cos(mid.theta) * SPLINE_STEP,
-      theta: end.theta
-    });
-  }
-}
-
-function invalidateSplineFrom(fromS) {
-  const keepIdx = Math.max(0, Math.floor(fromS / SPLINE_STEP));
-  splineCache.length = Math.min(splineCache.length, keepIdx + 1);
-}
-
-function roadPose(s) {
-  if (s <= 0) return { s: 0, x: 0, y: 0, z: s, theta: 0 };
-  ensureSplineUpTo(s);
-  const idx = Math.floor(s / SPLINE_STEP);
-  const frac = (s - idx * SPLINE_STEP) / SPLINE_STEP;
-  const a = splineCache[idx], b = splineCache[idx + 1] || a;
+function sampleSeg(seg, d) {
+  if (!seg || !seg.pts.length) return { x: 0, y: 0, z: d, theta: 0, width: RH };
+  const clamped = Math.max(0, Math.min(seg.len, d));
+  const idx = Math.min(seg.pts.length - 2, Math.floor(clamped / SEG_STEP));
+  const frac = (clamped - idx * SEG_STEP) / SEG_STEP;
+  const a = seg.pts[idx], b = seg.pts[idx + 1] || a;
   return {
-    s,
     x: a.x + (b.x - a.x) * frac,
     y: a.y + (b.y - a.y) * frac,
     z: a.z + (b.z - a.z) * frac,
-    theta: a.theta + (b.theta - a.theta) * frac
+    theta: a.theta + (b.theta - a.theta) * frac,
+    width: a.width + (b.width - a.width) * frac
   };
 }
 
-const roadSlope = s => Math.atan2(roadPose(s + 3.5).y - roadPose(s - 3.5).y, 7);
-const roadCurvature = s => (roadPose(s + 4).theta - roadPose(s - 4).theta) / 8;
+const segSlope = (seg, d) => Math.atan2(sampleSeg(seg, d + 3.5).y - sampleSeg(seg, d - 3.5).y, 7);
+const segCurvature = (seg, d) => (sampleSeg(seg, d + 4).theta - sampleSeg(seg, d - 4).theta) / 8;
 
-const RAMP_R = 175.0;
-const APRON_LEN = 100.0;
-const RAMP_ARC_LEN = RAMP_R * (Math.PI * 0.5);
-const TH_JOIN = Math.asin((RAMP_R - RH) / RAMP_R);
+function buildHighwayPoints(startPose, length, routeIdx, totalDistOffset, flattenStart = false, flattenEnd = false) {
+  const pts = [];
+  const steps = Math.ceil(length / SEG_STEP);
+  const cScale = ROUTES[routeIdx].curve;
+  let x = startPose.x, y = startPose.y, z = startPose.z, th = startPose.theta;
+  const baseTh = startPose.theta, baseY = startPose.y;
+
+  for (let i = 0; i <= steps; i++) {
+    const localD = i * SEG_STEP;
+    const globalS = totalDistOffset + localD;
+    let flatMask = 1;
+    if (flattenStart) flatMask = Math.min(flatMask, ss(0, 220, localD));
+    if (flattenEnd) flatMask = Math.min(flatMask, ss(length, length - 280, localD));
+
+    const env = ss(0.15, 0.42, Math.sin(globalS * 0.0014) + 0.25 * Math.cos(globalS * 0.00065));
+    const bend = flatMask * env * (Math.sin(globalS * 0.0048) * 0.42 + Math.cos(globalS * 0.0021) * 0.30) * cScale;
+    const hSin = Math.sin(globalS * 0.0042);
+    const hill = flatMask * (hSin > 0.15 ? Math.pow((hSin - 0.15) / 0.85, 1.35) * 28 : 0);
+
+    const targetTh = baseTh + bend;
+    const targetY = baseY + hill;
+    if (i > 0) {
+      const midTh = (th + targetTh) * 0.5;
+      x += Math.sin(midTh) * SEG_STEP;
+      z += Math.cos(midTh) * SEG_STEP;
+    }
+    th = targetTh;
+    y = targetY;
+    pts.push({ x, y, z, theta: th, width: RH });
+  }
+  return pts;
+}
+
+function expandInterchange(seg) {
+  if (seg.expanded) return;
+  seg.expanded = true;
+
+  const endPose = sampleSeg(seg, seg.len);
+  const routeIdx = seg.routeIdx;
+  const nextRouteIdx = (routeIdx + 1) % ROUTES.length;
+  const exitDir = Math.random() < 0.5 ? 1 : -1; // +1 = Left (+X), -1 = Right (-X)
+  const targetDeltaY = endPose.y > 12 ? -endPose.y - 5.75 : 12.0;
+
+  // 1. Continuing Main Highway (straight ahead past the exit)
+  const mainPts = buildHighwayPoints(endPose, 1250, routeIdx, seg.len, true, true);
+  const mainNext = createSegment({ pts: mainPts, routeIdx, kind: 'highway' });
+  seg.next.push(mainNext);
+
+  // 2. Exit Ramp curving 90 degrees off the side of `seg` starting at `branchStart`
+  const branchStart = Math.max(20, seg.len - RAMP_R);
+  const pStart = sampleSeg(seg, branchStart);
+  const fwdX = Math.sin(pStart.theta), fwdZ = Math.cos(pStart.theta);
+  const lftX = Math.cos(pStart.theta), lftZ = -Math.sin(pStart.theta);
+
+  const rampSteps = Math.ceil(RAMP_ARC_LEN / SEG_STEP);
+  const rampPts = [];
+  for (let i = 0; i <= rampSteps; i++) {
+    const p = i / rampSteps;
+    const th = p * (Math.PI * 0.5);
+    const localFwd = RAMP_R * Math.sin(th);
+    const localLat = exitDir * (RH * 2.0 + RAMP_R * (1 - Math.cos(th)));
+    const u = Math.min(1, p / 0.88);
+    const wy = pStart.y + ss(0, 1, u) * targetDeltaY;
+    rampPts.push({
+      x: pStart.x + fwdX * localFwd + lftX * localLat,
+      y: wy,
+      z: pStart.z + fwdZ * localFwd + lftZ * localLat,
+      theta: pStart.theta + exitDir * th,
+      width: RH
+    });
+  }
+  const rampSeg = createSegment({
+    pts: rampPts,
+    routeIdx: nextRouteIdx,
+    kind: 'ramp',
+    exitDir,
+    parentSeg: seg,
+    branchDist: branchStart
+  });
+  seg.branches.push({ startDist: branchStart, seg: rampSeg, dir: exitDir });
+
+  // 3. Real Intersecting Cross-Highway connected directly to the end of the ramp!
+  const rampEndPose = sampleSeg(rampSeg, rampSeg.len);
+  const crossFwdX = Math.sin(rampEndPose.theta), crossFwdZ = Math.cos(rampEndPose.theta);
+  // Extend 450 units BEFORE the merge point so traffic & oncoming highway stretch into infinity
+  const backStartPose = {
+    x: rampEndPose.x - crossFwdX * 450,
+    y: rampEndPose.y,
+    z: rampEndPose.z - crossFwdZ * 450,
+    theta: rampEndPose.theta
+  };
+  const approachPts = buildHighwayPoints(backStartPose, 450, nextRouteIdx, 0, true, true);
+  const approachSeg = createSegment({ pts: approachPts, routeIdx: nextRouteIdx, kind: 'highway' });
+
+  const forwardPts = buildHighwayPoints(rampEndPose, 1250, nextRouteIdx, 450, true, true);
+  const forwardSeg = createSegment({ pts: forwardPts, routeIdx: nextRouteIdx, kind: 'highway' });
+
+    approachSeg.next.push(forwardSeg);
+  rampSeg.next.push(forwardSeg);
+
+  // Populate the perpendicular highway with live ambient cross-traffic
+  if (st && st.traffic) {
+    const crossCols = [[0.22, 0.52, 0.98], [0.98, 0.75, 0.05], [0.04, 0.84, 0.62], [0.98, 0.34, 0.04]];
+    for (let k = 0; k < 4; k++) {
+      const spawnS = 60 + k * 95;
+      const lane = [-6.2, 0, 6.2][Math.random() * 3 | 0];
+      const isSemi = k === 1;
+      st.traffic.push({
+        seg: approachSeg,
+        segS: spawnS,
+        lat: lane,
+        targetLat: lane,
+        spd: isSemi ? 74 : (84 + Math.random() * 20),
+        w: isSemi ? 3.2 : 2.5,
+        h: isSemi ? 4.2 : 1.8,
+        len: isSemi ? 16 : 6.2,
+        col: isSemi ? [0.85, 0.16, 0.16] : crossCols[k % crossCols.length],
+        top: isSemi ? [0.95, 0.5, 0.05] : [0.85, 0.95, 1],
+        nm: false
+      });
+    }
+  }
+
+
+   // Only expand 1 level deep so it doesn't recurse infinitely!
+}
+
+function initRoadNetwork() {
+  roadSegments = [];
+  nextSegId = 1;
+  const startPts = buildHighwayPoints({ x: 0, y: 0, z: 0, theta: 0 }, 980, 0, 0, true, true);
+  const firstSeg = createSegment({ pts: startPts, routeIdx: 0, kind: 'highway' });
+  expandInterchange(firstSeg);
+  return firstSeg;
+}
+
 
 function start() {
   initAudio();
   if (ac && ac.state === 'suspended') ac.resume();
-  resetSpline();
+  const startSeg = initRoadNetwork();
   st = {
-    run: true, s: 0, score: 0, route: 0, prevRoute: 0, speed: 115,
+    run: true, seg: startSeg, segS: 0, s: 0, score: 0, route: 0, prevRoute: 0, speed: 115,
     lat: 0, vlat: 0, steer: 0, drift: 0, camTheta: 0,
     y: 0, vy: 0, air: false, pitch: 0, roll: 0, flipS: 0, rollS: 0,
     boost: 0, draft: 0, combo: 1, comboT: 0, msgT: 0, tod: 0,
-    traffic: [], hazards: [], pads: [], ops: [], ups: [], parts: [],
-    nextExit: 980, exitOpen: false, exitDir: 1, nextRoute: 1,
-    exitTargetY: 12.0, exitCarX: -240, onRampBranch: false, rampEndS: 0, rampEntrySpd: 180,
-    sceneryBlend: 1,
-    spCd: 0.3, hzCd: 2.6, opCd: 850, upCd: 200
+    traffic: [], hazards: [], pads: [], parts: [],
+    sceneryBlend: 1, spCd: 0.3, hzCd: 2.6
   };
   $('overlay').style.display = 'none';
   $('exit-sign').style.display = 'none';
@@ -191,6 +285,39 @@ function crash(why) {
   $('re').onclick = start;
 }
 
+function advanceAlongGraph(seg, segS, lat, dist, takeBranchDir = 0) {
+  let curSeg = seg;
+  let curS = segS + dist;
+  let curLat = lat;
+  let switchedToRamp = false;
+  let joinedNewRoute = false;
+
+  // Check if player (by lane position) or AI traffic (by takeBranchDir) enters an exit ramp
+  for (const br of curSeg.branches) {
+    if (curS >= br.startDist && curS <= br.startDist + 28) {
+      const playerCommits = takeBranchDir === 0 && ((br.dir > 0 && curLat > RH - 1.5) || (br.dir < 0 && curLat < -RH + 1.5));
+      const aiCommits = takeBranchDir !== 0 && takeBranchDir === br.dir && Math.abs(curLat - br.dir * 6.2) < 2.5;
+      if (playerCommits || aiCommits) {
+        curS = curS - br.startDist;
+        curLat = curLat - br.dir * (RH * 2.0);
+        curSeg = br.seg;
+        switchedToRamp = true;
+        break;
+      }
+    }
+  } // <-- END OF for (const br of curSeg.branches)
+
+
+  while (curS >= curSeg.len && curSeg.next.length > 0) {
+    curS -= curSeg.len;
+    const prevKind = curSeg.kind;
+    curSeg = curSeg.next[0];
+    if (prevKind === 'ramp') joinedNewRoute = true;
+    expandInterchange(curSeg);
+  }
+  return { seg: curSeg, segS: curS, lat: curLat, switchedToRamp, joinedNewRoute };
+}
+
 function update(dt) {
   if (!st || !st.run) return;
   const rt = ROUTES[st.route];
@@ -199,14 +326,13 @@ function update(dt) {
   st.tod = Math.min(1, st.s / 7500);
 
   if (st.sceneryBlend < 1) {
-    st.sceneryBlend = Math.min(1, st.sceneryBlend + dt * 0.13);
+    st.sceneryBlend = Math.min(1, st.sceneryBlend + dt * 0.14);
   }
 
   const L = keys['ArrowLeft'] || keys['KeyA'];
   const R = keys['ArrowRight'] || keys['KeyD'];
   const U = keys['ArrowUp'] || keys['KeyW'];
   const D = keys['ArrowDown'] || keys['KeyS'];
-  // Left = +lat (screen left), Right = -lat (screen right)
   const sIn = (L ? 1 : 0) - (R ? 1 : 0);
   const pIn = (D ? 1 : 0) - (U ? 1 : 0);
 
@@ -214,12 +340,11 @@ function update(dt) {
   const maxS = rt.max + (st.boost > 0 ? 75 : 0);
 
   if (!st.air) {
-    if (st.onRampBranch) {
-      const rem = Math.max(0, st.rampEndS - st.s);
-      const prog = 1 - Math.min(1, rem / RAMP_ARC_LEN);
-      const apexMin = U ? 118 : (D ? 62 : 92);
-      const targetSpd = st.rampEntrySpd * (1 - prog * 0.52) + apexMin * (prog * 0.52);
-      st.speed += (targetSpd - st.speed) * Math.min(1, dt * 3.8);
+    if (st.seg.kind === 'ramp') {
+      const prog = Math.min(1, st.segS / Math.max(1, st.seg.len));
+      const apexMin = U ? 125 : (D ? 65 : 98);
+      const targetSpd = 175 * (1 - prog * 0.45) + apexMin * (prog * 0.45);
+      st.speed += (targetSpd - st.speed) * Math.min(1, dt * 3.5);
       if (D) st.speed = Math.max(60, st.speed - 90 * dt);
     } else {
       if (U || st.boost > 0) st.speed += (st.boost > 0 ? 150 : 62) * dt;
@@ -229,126 +354,60 @@ function update(dt) {
     }
   }
 
-  const oldS = st.s;
-  st.s += st.speed * dt * 0.54;
+  const poseOld = sampleSeg(st.seg, st.segS);
+  const stepDist = st.speed * dt * 0.54;
+  st.s += stepDist;
 
-  if (st.s >= st.opCd && rt.env !== 'tunnel') {
-    const sPos = st.s + 620;
-    const pTest = roadPose(sPos);
-    const baseY = splineEvents.length ? splineEvents[splineEvents.length - 1].y1 : 0;
-    if ((pTest.y - baseY) < 2.0 && (!st.exitOpen || Math.abs(sPos - st.nextExit) > 380)) {
-      st.ops.push({ s: sPos, carX: -320 });
-      st.opCd = st.s + 980 + Math.random() * 320;
-    } else {
-      st.opCd = st.s + 140;
-    }
-  }
-  for (let i = st.ops.length - 1; i >= 0; i--) {
-    st.ops[i].carX += 48 * dt;
-    if (st.ops[i].carX > 320) st.ops[i].carX = -320;
-    if (st.ops[i].s < st.s - 35) st.ops.splice(i, 1);
-  }
+  const nav = advanceAlongGraph(st.seg, st.segS, st.lat, stepDist);
+  st.seg = nav.seg;
+  st.segS = nav.segS;
+  st.lat = nav.lat;
 
-  if (st.s >= st.upCd && rt.env !== 'tunnel') {
-    const sPos = st.s + 620;
-    const pTest = roadPose(sPos);
-    const baseY = splineEvents.length ? splineEvents[splineEvents.length - 1].y1 : 0;
-    if ((pTest.y - baseY) > 16.5 && (!st.exitOpen || Math.abs(sPos - st.nextExit) > 380)) {
-      st.ups.push({ s: sPos, carX: -320 });
-      st.upCd = st.s + 480;
-    } else {
-      st.upCd = st.s + 100;
-    }
-  }
-  for (let i = st.ups.length - 1; i >= 0; i--) {
-    st.ups[i].carX += 52 * dt;
-    if (st.ups[i].carX > 320) st.ups[i].carX = -320;
-    if (st.ups[i].s < st.s - 35) st.ups.splice(i, 1);
-  }
-
-  if (!st.exitOpen && !st.onRampBranch && st.s >= st.nextExit - 680) {
-    st.exitOpen = true;
-    st.exitDir = Math.random() < 0.5 ? 1 : -1; // +1 = Left (+lat), -1 = Right (-lat)
-    st.nextRoute = (st.route + 1) % ROUTES.length;
-    const pEx = roadPose(st.nextExit);
-    const baseY = splineEvents.length ? splineEvents[splineEvents.length - 1].y1 : 0;
-    st.exitTargetY = (pEx.y - baseY) > 12 ? -(pEx.y - baseY) - 5.75 : 12.0;
-    const nr = ROUTES[st.nextRoute];
-    const kindLbl = st.exitTargetY > 0 ? 'OVERPASS' : 'UNDERPASS';
-    $('exit-sign').innerHTML = `EXIT ${st.exitDir > 0 ? '&larr; LEFT' : 'RIGHT &rarr;'} TO ${kindLbl}: ${nr.name} (${nr.tier} | ${nr.mult.toFixed(1)}x)`;
-    $('exit-sign').style.display = 'block';
-    invalidateSplineFrom(st.s + 10);
-  }
-
-  if (st.exitOpen) {
-    st.exitCarX += 50 * dt;
-    if (st.exitCarX > 320) st.exitCarX = -320;
-  }
-
-  // Detect steering into the exit lane (+lat = Left, -lat = Right)
-  const rampStartS = st.nextExit - RAMP_R;
-  const rampEntryS = rampStartS - APRON_LEN;
-  if (st.exitOpen && !st.onRampBranch && st.s >= rampStartS - 18 && st.s <= st.nextExit) {
-    if ((st.exitDir > 0 && st.lat > RH - 1.5) || (st.exitDir < 0 && st.lat < -RH + 1.5)) {
-      st.onRampBranch = true;
-      st.rampEntrySpd = st.speed;
-      const p0 = roadPose(st.s);
-      const endS = st.s + RAMP_ARC_LEN;
-      st.rampEndS = endS;
-      splineEvents.push({
-        s0: st.s,
-        s1: endS,
-        y0: p0.y,
-        y1: p0.y + st.exitTargetY,
-        th0: p0.theta,
-        th1: p0.theta + st.exitDir * (Math.PI * 0.5),
-        joinFrac: TH_JOIN / (Math.PI * 0.5)
-      });
-      invalidateSplineFrom(st.s);
-      st.lat = 0;
-      st.vlat = 0;
-      toast(`EXITING ONTO ${ROUTES[st.nextRoute].name} RAMP!`, '#2dd4bf');
-    }
-  }
-
-  if (st.onRampBranch && st.s >= st.rampEndS) {
-    st.onRampBranch = false;
-    st.exitOpen = false;
-    st.prevRoute = st.route;
-    st.route = st.nextRoute;
-    st.sceneryBlend = 0.02;
+  if (nav.switchedToRamp) {
     $('exit-sign').style.display = 'none';
-    st.nextExit = st.s + 1250;
+    toast(`EXITING ONTO ${ROUTES[st.seg.routeIdx].name} RAMP!`, '#2dd4bf');
+  }
+  if (nav.joinedNewRoute) {
+    st.prevRoute = st.route;
+    st.route = st.seg.routeIdx;
+    st.sceneryBlend = 0.02;
     const pts = 1000 * ROUTES[st.route].mult;
     st.score += pts;
     sfx(540, 0.35, 'triangle', 0.11);
     toast(`JOINED ${ROUTES[st.route].name}! +${pts | 0}`, '#34d399');
   }
 
-  if (st.exitOpen && !st.onRampBranch && st.s > st.nextExit + 15) {
-    st.exitOpen = false;
+  const activeBr = st.seg.branches.find(b => st.segS >= b.startDist - 520 && st.segS <= b.startDist + 180);
+  if (activeBr && st.seg.kind === 'highway') {
+    const nr = ROUTES[activeBr.seg.routeIdx];
+    const endY = sampleSeg(activeBr.seg, activeBr.seg.len).y;
+    const kindLbl = endY > poseOld.y ? 'OVERPASS' : 'UNDERPASS';
+    $('exit-sign').innerHTML = `EXIT ${activeBr.dir > 0 ? '&larr; LEFT' : 'RIGHT &rarr;'} TO ${kindLbl}: ${nr.name} (${nr.tier} | ${nr.mult.toFixed(1)}x)`;
+    $('exit-sign').style.display = 'block';
+  } else {
     $('exit-sign').style.display = 'none';
-    st.nextExit = st.s + 1150;
-    invalidateSplineFrom(st.s + 10);
   }
 
-  const poseNow = roadPose(st.s);
-  const poseOld = roadPose(oldS);
+  if (roadSegments.length > 24) {
+    const curPose = sampleSeg(st.seg, st.segS);
+    roadSegments = roadSegments.filter(s => {
+      if (s === st.seg || st.seg.next.includes(s)) return true;
+      const mid = sampleSeg(s, s.len * 0.5);
+      return Math.hypot(mid.x - curPose.x, mid.z - curPose.z) < 1800;
+    });
+  }
+
+  const poseNow = sampleSeg(st.seg, st.segS);
   const roadY = poseNow.y;
-  const rPitch = -roadSlope(st.s) * 1.45;
-  const slp = (poseNow.y - poseOld.y) / Math.max(0.01, st.s - oldS);
-   const ds = Math.max(0.01, st.s - oldS);
+  const rPitch = -segSlope(st.seg, st.segS) * 1.45;
+  const ds = Math.max(0.01, stepDist);
   const roadVy = Math.max(-25, Math.min(16, ((roadY - poseOld.y) / ds) * (st.speed * 0.54)));
 
   if (!st.air) {
-    // Carry upward momentum slightly over rounded crests while snapping down into dips
-    if (roadVy > st.vy) {
-      st.vy = roadVy;
-    } else {
-      st.vy = Math.max(roadVy, st.vy - 28 * dt);
-    }
+    if (roadVy > st.vy) st.vy = roadVy;
+    else st.vy = Math.max(roadVy, st.vy - 28 * dt);
 
-    if (!st.onRampBranch && st.vy > roadVy + 0.65 && st.speed > 145) {
+    if (st.seg.kind === 'highway' && st.vy > roadVy + 0.65 && st.speed > 145) {
       st.air = true;
       st.vy = Math.min(st.vy, 14.0);
       st.y += st.vy * dt;
@@ -361,9 +420,6 @@ function update(dt) {
       st.roll += (0 - st.roll) * Math.min(1, dt * 12);
     }
   } else {
-
-
-
     st.vy -= 28 * dt;
     st.y += st.vy * dt;
     st.pitch += pIn * 5.6 * dt;
@@ -391,23 +447,24 @@ function update(dt) {
       }
       st.pitch = rPitch;
       st.roll = 0;
-st.vy = roadVy;
+      st.vy = roadVy;
     }
   }
 
-  st.camTheta += (poseNow.theta - st.camTheta) * Math.min(1, dt * 8.5);
+  let dTheta = poseNow.theta - st.camTheta;
+  while (dTheta > Math.PI) dTheta -= Math.PI * 2;
+  while (dTheta < -Math.PI) dTheta += Math.PI * 2;
+  st.camTheta += dTheta * Math.min(1, dt * 8.5);
 
   if (!st.air) {
-    st.steer += (sIn - st.steer) * Math.min(1, dt * 6.5);
+    st.steer += (sIn - st.steer) * Math.min(1, dt * 7.5);
     const fwdSpeed = st.speed * 0.54;
-    const roadTurnRate = st.onRampBranch ? 0 : roadCurvature(st.s) * fwdSpeed;
-    // Subtract road turn rate from vlat so the car continues straight in world space until steered
+    const roadTurnRate = segCurvature(st.seg, st.segS) * fwdSpeed;
     st.vlat -= roadTurnRate * fwdSpeed * dt;
     st.vlat += st.steer * 58.0 * dt;
     st.vlat *= Math.pow(0.18, dt);
     st.lat += st.vlat * dt;
     st.drift = st.steer * 0.45 - st.vlat * 0.025;
-
 
     if (Math.abs(st.drift) > 0.22 && st.speed > 85) {
       st.score += Math.abs(st.drift) * 45 * dt * rt.mult * st.combo;
@@ -424,13 +481,14 @@ st.vy = roadVy;
     }
   }
 
-  // Guardrail bounds (+lat = Left side, -lat = Right side): hitting the guardrail triggers crash!
   let lLim = RH - 0.2, rLim = RH - 0.2;
-  if (st.exitOpen && !st.onRampBranch && st.s > rampEntryS) {
-    const p = Math.min(1, (st.s - rampEntryS) / APRON_LEN);
-    const extra = p * (RH * 2.0);
-    if (st.exitDir > 0) lLim += extra;
-    else rLim += extra;
+  for (const br of st.seg.branches) {
+    if (st.segS > br.startDist - 100 && st.segS < br.startDist + 175) {
+      const p = Math.min(1, Math.max(0, (st.segS - (br.startDist - 100)) / 100));
+      const extra = p * (RH * 2.0);
+      if (br.dir > 0) lLim += extra;
+      else rLim += extra;
+    }
   }
   if (!st.air && (st.lat > lLim || st.lat < -rLim)) {
     if (st.lat > lLim + 0.9 || st.lat < -rLim - 0.9) {
@@ -442,51 +500,166 @@ st.vy = roadVy;
     }
   }
 
-  if ((st.spCd -= dt) <= 0 && !st.onRampBranch) {
-    const s = st.s + 620, lane = [-6.2, 0, 6.2][Math.random() * 3 | 0], r = Math.random();
-    if (r < 0.20) st.traffic.push({ kind: 'school_bus', lat: lane, s, spd: 66 + Math.random() * 16, w: 3.1, h: 3.5, len: 14.2, col: [0.98, 0.74, 0.04], top: [0.98, 0.82, 0.12], nm: false });
-    else if (r < 0.38) st.traffic.push({ kind: 'semi', lat: lane, s, spd: 72 + Math.random() * 18, w: 3.2, h: 4.2, len: 16, col: [0.85, 0.16, 0.16], top: [0.95, 0.5, 0.05], nm: false });
-    else if (r < 0.50) st.traffic.push({ kind: 'limo', lat: lane, s, spd: 82 + Math.random() * 18, w: 2.7, h: 1.8, len: 13, col: [0.1, 0.12, 0.18], top: [0.25, 0.75, 0.95], nm: false });
-    else if (r < 0.62) st.traffic.push({ kind: 'ramp', lat: lane, s, spd: 68 + Math.random() * 14, w: 3.2, h: 2.2, len: 12, col: [0.96, 0.5, 0.05], top: [0.99, 0.78, 0.15], nm: false });
+  if ((st.spCd -= dt) <= 0) {
+    const sp = advanceAlongGraph(st.seg, st.segS, 0, 560);
+    const lane = [-6.2, 0, 6.2][Math.random() * 3 | 0], r = Math.random();
+       const baseObj = { seg: sp.seg, segS: sp.segS, lat: lane, targetLat: lane, exitChoice: Math.random() < 0.25 ? (Math.random() < 0.5 ? 1 : -1) : 0, nm: false };
+
+    if (r < 0.20) st.traffic.push({ ...baseObj, kind: 'school_bus', spd: 66 + Math.random() * 16, w: 3.1, h: 3.5, len: 14.2, col: [0.98, 0.74, 0.04], top: [0.98, 0.82, 0.12] });
+    else if (r < 0.38) st.traffic.push({ ...baseObj, kind: 'semi', spd: 72 + Math.random() * 18, w: 3.2, h: 4.2, len: 16, col: [0.85, 0.16, 0.16], top: [0.95, 0.5, 0.05] });
+    else if (r < 0.50) st.traffic.push({ ...baseObj, kind: 'limo', spd: 82 + Math.random() * 18, w: 2.7, h: 1.8, len: 13, col: [0.1, 0.12, 0.18], top: [0.25, 0.75, 0.95] });
+    else if (r < 0.62) st.traffic.push({ ...baseObj, kind: 'ramp', spd: 68 + Math.random() * 14, w: 3.2, h: 2.2, len: 12, col: [0.96, 0.5, 0.05], top: [0.99, 0.78, 0.15] });
     else {
       const cols = [[0.22, 0.52, 0.98], [0.98, 0.75, 0.05], [0.52, 0.22, 0.92], [0.04, 0.84, 0.62], [0.98, 0.34, 0.04]];
-      st.traffic.push({ kind: 'car', lat: lane, s, spd: 80 + Math.random() * 28, w: 2.5, h: 1.8, len: 6.2, col: cols[Math.random() * cols.length | 0], top: [0.85, 0.95, 1], nm: false });
+      st.traffic.push({ ...baseObj, kind: 'car', spd: 80 + Math.random() * 28, w: 2.5, h: 1.8, len: 6.2, col: cols[Math.random() * cols.length | 0], top: [0.85, 0.95, 1] });
     }
-    if (Math.random() < 0.32) st.pads.push({ lat: [-6, 0, 6][Math.random() * 3 | 0], s: st.s + 620, used: false });
+    if (Math.random() < 0.32) st.pads.push({ seg: sp.seg, segS: sp.segS, lat: [-6, 0, 6][Math.random() * 3 | 0], used: false });
     st.spCd = Math.max(0.55, 1.3 - st.route * 0.16);
   }
 
-  if ((st.hzCd -= dt) <= 0 && st.s > 300 && !st.onRampBranch) {
-    const s = st.s + 620, r = Math.random();
-    if (r < 0.34) st.hazards.push({ kind: 'stopped_bus', lat: -7.6, s, w: 4.8, h: 3.5, len: 14.2 });
-    else if (r < 0.60) st.hazards.push({ kind: 'flipped_semi', lat: Math.random() < 0.5 ? -3.2 : 3.2, s, w: 10, h: 3.2, len: 6.5 });
-    else if (r < 0.82) st.hazards.push({ kind: 'pileup', lat: [-6, 0, 6][Math.random() * 3 | 0], s, w: 5.2, h: 2.2, len: 7.5 });
-    else st.hazards.push({ kind: 'police', lat: Math.random() < 0.5 ? -8.2 : 8.2, s, w: 2.8, h: 2, len: 8.5 });
-    st.hzCd = Math.max(2.5, 4.8 - st.route * 0.45);
-  }
+     const drawCop = (wx, wy, wz, yaw, fl) => {
+      box(wx, wy + 1, wz, 2.6, 1.8, 5.8, [.12, .22, .38], 0, yaw);
+      box(wx, wy + 1.9, wz, 2.1, .3, 2.6, [.95, .96, .98], 0, yaw);
+      const lX = Math.cos(yaw), lZ = -Math.sin(yaw);
+      box(wx - lX * .55, wy + 2.15, wz - lZ * .55, .75, .35, .8, fl ? [1, .1, .1] : [.1, .4, 1], 0, yaw, 0, .95);
+      box(wx + lX * .55, wy + 2.15, wz + lZ * .55, .75, .35, .8, fl ? [.1, .4, 1] : [1, .1, .1], 0, yaw, 0, .95);
+    };
+
+    for (const h of st.hazards) {
+      const p = sampleSeg(h.seg, h.segS), lX = Math.cos(p.theta), lZ = -Math.sin(p.theta);
+      const fX = Math.sin(p.theta), fZ = Math.cos(p.theta);
+      const hx = p.x + lX * h.lat, hz = p.z + lZ * h.lat, cy = p.y, tp = -segSlope(h.seg, h.segS) * 1.4, yw = p.theta;
+      const fl = Math.floor(Date.now() / 130) % 2 === 0;
+
+      if (h.kind === 'stopped_bus') {
+        drawBus(hx, cy, hz, 3.1, 14.2, tp, yw, true);
+      } else if (h.kind === 'flipped_semi' || h.kind === 'pileup') {
+        // Core wreckage (either overturned semi trailer or multi-car pileup)
+        if (h.kind === 'flipped_semi') {
+          box(hx, cy + 1.6, hz, h.w, h.h, 3.8, [.85, .16, .16], 0, yw + .08, .18);
+          box(hx + lX * 4.2, cy + 1.2, hz + lZ * 4.2, 3.2, 2.4, 3.4, [.95, .96, .98], 0, yw - .25, .1);
+        } else {
+          box(hx - lX * 2.4, cy + 1, hz - lZ * 2.4, 2.7, 1.8, 5.6, [.96, .5, .05], 0, yw + .42);
+          box(hx + lX * 1.8, cy + 1, hz + lZ * 1.8, 2.6, 1.7, 5.4, [.22, .52, .98], 0, yw - .55);
+          box(hx, cy + 1.2, hz + fZ * 1.2, 2.8, 1.9, 5.2, [.92, .18, .22], 0, yw + 1.2, .15);
+        }
+
+        // Flanking police cruisers with flashing red/blue lights
+        drawCop(hx - lX * 3.8 - fX * 8.5, cy, hz - lZ * 3.8 - fZ * 8.5, yw + 0.35, fl);
+        drawCop(hx + lX * 3.8 + fX * 7.5, cy, hz + lZ * 3.8 + fZ * 7.5, yw - 0.4, !fl);
+
+        // Stalled civilian cars stopped behind the wreck (leaving gapLat open if !hasRamp)
+        const stallLat = h.hasRamp ? -h.lat : -h.gapLat * 0.4;
+        box(p.x + lX * stallLat - fX * 16, cy + .95, p.z + lZ * stallLat - fZ * 16, 2.5, 1.8, 6.0, [.04, .84, .62], tp, yw + .08);
+        box(p.x + lX * (stallLat * 0.6) - fX * 26, cy + .95, p.z + lZ * (stallLat * 0.6) - fZ * 26, 2.5, 1.8, 6.0, [.52, .22, .92], tp, yw - .05);
+      } else {
+        drawCop(hx, cy, hz, yw, fl);
+      }
+    }
+
+
+
+  const carWX = poseNow.x + Math.cos(poseNow.theta) * st.lat;
+  const carWZ = poseNow.z - Math.sin(poseNow.theta) * st.lat;
 
   for (let i = st.pads.length - 1; i >= 0; i--) {
     const p = st.pads[i];
-    if (!p.used && !st.air && Math.abs(p.s - st.s) < 6 && Math.abs(p.lat - st.lat) < 2.8) {
+    const pp = sampleSeg(p.seg, p.segS);
+    const px = pp.x + Math.cos(pp.theta) * p.lat, pz = pp.z - Math.sin(pp.theta) * p.lat;
+    const dist = Math.hypot(px - carWX, pz - carWZ);
+    if (!p.used && !st.air && dist < 4.5 && Math.abs(pp.y - st.y) < 3) {
       p.used = true;
       st.boost = 2;
       st.speed += 55;
       sfx(780, 0.28, 'sawtooth', 0.1);
       toast('BOOST PAD!', '#2dd4bf');
     }
-    if (p.s < st.s - 30) st.pads.splice(i, 1);
+    if (dist > 700 && p.seg !== st.seg) st.pads.splice(i, 1);
   }
 
-  let drafting = false;
+   let drafting = false;
+  const LANES = [-6.2, 0, 6.2];
   for (let i = st.traffic.length - 1; i >= 0; i--) {
     const t = st.traffic[i];
-    t.s += t.spd * dt * 0.54;
-    const ds = t.s - st.s, dlat = Math.abs(t.lat - st.lat);
-    if ((t.kind === 'semi' || t.kind === 'school_bus') && !st.air && ds > 8 && ds < 40 && dlat < 2.3) {
+    if (t.targetLat === undefined) t.targetLat = t.lat;
+
+    // Check if blocked ahead on the same segment or immediate next segment
+    let blocked = false;
+    for (let j = 0; j < st.traffic.length; j++) {
+      if (i === j) continue;
+      const o = st.traffic[j];
+      const sameOrNext = (o.seg === t.seg && o.segS > t.segS && o.segS - t.segS < 36) ||
+                         (t.seg.next.includes(o.seg) && (t.seg.len - t.segS + o.segS) < 36);
+      if (sameOrNext && Math.abs(o.lat - t.targetLat) < 3.2) {
+        blocked = true;
+        break;
+      }
+    }
+    if (!blocked) {
+      for (const h of st.hazards) {
+        const sameOrNext = (h.seg === t.seg && h.segS > t.segS && h.segS - t.segS < 42) ||
+                           (t.seg.next.includes(h.seg) && (t.seg.len - t.segS + h.segS) < 42);
+        if (sameOrNext && Math.abs(h.lat - t.targetLat) < h.w * 0.5 + 2.2) {
+          blocked = true;
+          break;
+        }
+      }
+    }
+
+    if (blocked) {
+      // Pick an adjacent lane that isn't also blocked
+      const candidates = LANES.filter(l => Math.abs(l - t.targetLat) > 1 && Math.abs(l - t.lat) < 7.5);
+      for (const cand of candidates) {
+        const candClear = !st.traffic.some((o, idx) => idx !== i && (o.seg === t.seg || t.seg.next.includes(o.seg)) && Math.abs(o.lat - cand) < 3.2 && Math.abs(o.segS - t.segS) < 32);
+        if (candClear) {
+          t.targetLat = cand;
+          break;
+        }
+      }
+    }
+    // Slow down and queue up when pulling up to a pileup or overturned truck
+    if (t.baseSpd === undefined) t.baseSpd = t.spd;
+    let targetSpd = t.baseSpd;
+    for (const h of st.hazards) {
+      if (h.kind !== 'pileup' && h.kind !== 'flipped_semi') continue;
+      const distToWreck = h.seg === t.seg ? (h.segS - t.segS) : (t.seg.next.includes(h.seg) ? (t.seg.len - t.segS + h.segS) : 999);
+      if (distToWreck > 0 && distToWreck < 110) {
+        // If this scene has a narrow slot and the car is aligned with it, creep through slowly; otherwise stop/stall
+        const inNarrowSlot = !h.hasRamp && Math.abs(t.lat - h.gapLat) < 2.2;
+        targetSpd = inNarrowSlot ? 26 : Math.max(8, (distToWreck / 110) * 38);
+        break;
+      }
+    }
+    t.spd += (targetSpd - t.spd) * Math.min(1, dt * 3.2);
+
+
+    // Smoothly steer laterally toward targetLat
+    t.lat += (t.targetLat - t.lat) * Math.min(1, dt * 3.8);
+
+    if (t.exitChoice && t.seg.branches.length) {
+      const br = t.seg.branches[0];
+      if (br.dir === t.exitChoice && t.segS > br.startDist - 140 && t.segS < br.startDist + 20) {
+        t.targetLat = br.dir * 6.2;
+      }
+    }
+
+    const tNav = advanceAlongGraph(t.seg, t.segS, t.lat, t.spd * dt * 0.54, t.exitChoice || 0);
+    t.seg = tNav.seg;
+    t.segS = tNav.segS;
+    t.lat = tNav.lat;
+
+
+    const tp = sampleSeg(t.seg, t.segS);
+    const tx = tp.x + Math.cos(tp.theta) * t.lat, tz = tp.z - Math.sin(tp.theta) * t.lat;
+    const dx = tx - carWX, dz = tz - carWZ;
+    const fwdDist = dx * Math.sin(poseNow.theta) + dz * Math.cos(poseNow.theta);
+    const sideDist = Math.abs(dx * Math.cos(poseNow.theta) - dz * Math.sin(poseNow.theta));
+
+    if ((t.kind === 'semi' || t.kind === 'school_bus') && !st.air && fwdDist > 8 && fwdDist < 40 && sideDist < 2.3 && Math.abs(tp.y - st.y) < 3) {
       drafting = true;
       st.draft = Math.min(100, st.draft + 58 * dt);
     }
-    if (!t.nm && ds < 0 && ds > -7 && dlat >= t.w * 0.5 + 1.1 && dlat < t.w * 0.5 + 3.4) {
+    if (!t.nm && fwdDist < 0 && fwdDist > -7 && sideDist >= t.w * 0.5 + 1.1 && sideDist < t.w * 0.5 + 3.4 && Math.abs(tp.y - st.y) < 3) {
       t.nm = true;
       st.combo++;
       st.comboT = 3.5;
@@ -495,13 +668,13 @@ st.vy = roadVy;
       sfx(600, 0.15, 'square', 0.08);
       toast(`NEAR MISS x${st.combo}! +${pts | 0}`, '#fb923c');
     }
-    if (Math.abs(ds) < t.len * 0.5 + 2 && dlat < t.w * 0.5 + 1 && st.y <= roadPose(t.s).y + t.h + 0.5) {
+    if (Math.abs(fwdDist) < t.len * 0.5 + 2 && sideDist < t.w * 0.5 + 1 && st.y <= tp.y + t.h + 0.5 && st.y >= tp.y - 2) {
       if (t.kind === 'ramp') {
         st.air = true;
         st.vy = 16.5;
         st.flipS = 0;
         st.rollS = 0;
-        st.y = roadPose(t.s).y + 2.8;
+        st.y = tp.y + 2.8;
         sfx(460, 0.25, 'triangle', 0.1);
         toast('RAMP LAUNCH!', '#f97316');
       } else {
@@ -509,7 +682,7 @@ st.vy = roadVy;
         return;
       }
     }
-    if (t.s < st.s - 35) st.traffic.splice(i, 1);
+    if (Math.hypot(dx, dz) > 750) st.traffic.splice(i, 1);
   }
 
   if (!drafting) {
@@ -525,11 +698,23 @@ st.vy = roadVy;
 
   for (let i = st.hazards.length - 1; i >= 0; i--) {
     const h = st.hazards[i];
-    if (Math.abs(h.s - st.s) < h.len * 0.5 + 1.8 && Math.abs(h.lat - st.lat) < h.w * 0.5 + 0.9 && st.y <= roadPose(h.s).y + h.h + 0.5) {
+    const hp = sampleSeg(h.seg, h.segS);
+    const hx = hp.x + Math.cos(hp.theta) * h.lat, hz = hp.z - Math.sin(hp.theta) * h.lat;
+    const dx = hx - carWX, dz = hz - carWZ;
+    const fwdDist = dx * Math.sin(poseNow.theta) + dz * Math.cos(poseNow.theta);
+    const sideDist = Math.abs(dx * Math.cos(poseNow.theta) - dz * Math.sin(poseNow.theta));
+    if (!h.sirenPlayed && (h.kind === 'pileup' || h.kind === 'flipped_semi') && Math.abs(fwdDist) < 120) {
+      h.sirenPlayed = true;
+      sfx(880, 0.22, 'sine', 0.06);
+      setTimeout(() => sfx(660, 0.28, 'sine', 0.06), 230);
+    }
+
+
+    if (Math.abs(fwdDist) < h.len * 0.5 + 1.8 && sideDist < h.w * 0.5 + 0.9 && st.y <= hp.y + h.h + 0.5 && st.y >= hp.y - 2) {
       crash(h.kind === 'stopped_bus' ? 'Hit a stopped School Bus with flashing stop-arm!' : `Hit a ${h.kind.replace('_', ' ')} hazard!`);
       return;
     }
-    if (h.s < st.s - 35) st.hazards.splice(i, 1);
+    if (Math.hypot(dx, dz) > 750) st.hazards.splice(i, 1);
   }
 
   for (let i = st.parts.length - 1; i >= 0; i--) {

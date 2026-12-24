@@ -66,14 +66,40 @@ function drawBus(cx, cy, rz, w, len, tp, yw, stopped) {
     pbox(cx, cy + 1.8, rz, w * .98, -.05, len * .24, .38, .38, .26, !fl ? [1, .15, .15] : [.25, .02, .02], tp, yw, 0, !fl ? 1 : .1);
   }
 }
+function isOverRoad(wx, wy, wz, ignoreSeg = null) {
+  for (const seg of roadSegments) {
+    if (seg === ignoreSeg) continue;
+    for (let i = 0; i < seg.pts.length; i += 2) {
+      const pt = seg.pts[i];
+      if (pt.y < wy - 1.5 && Math.hypot(pt.x - wx, pt.z - wz) < RH * 2.3) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
-function drawHighwaySlice(cx, cy, rz, sp, yw, segLen, alt, env, hasLeftExit, hasRightExit, overUnderpass) {
+function isNearAnyRoad(wx, wz, radius = RH + 16) {
+  for (const seg of roadSegments) {
+    for (let i = 0; i < seg.pts.length; i += 2) {
+      const pt = seg.pts[i];
+      if (Math.hypot(pt.x - wx, pt.z - wz) < radius) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+
+function drawHighwaySlice(cx, cy, rz, sp, yw, segLen, alt, env, hasLeftExit, hasRightExit, overUnderpass, seg = null) {
   if (cy > .5) {
     box(cx, cy - 1.4, rz, RH * 2 + 2.2, 2.2, segLen, [.42, .45, .5], sp, yw);
-    if (alt && !overUnderpass) {
+    if (alt && !overUnderpass && !isOverRoad(cx, cy, rz, seg)) {
       box(cx - RH * .65, (cy - 6.5) * .5, rz, 1.8, cy + 6.5, 1.8, [.36, .39, .44], 0, yw);
       box(cx + RH * .65, (cy - 6.5) * .5, rz, 1.8, cy + 6.5, 1.8, [.36, .39, .44], 0, yw);
     }
+
   } else if (cy < -0.5) {
     pbox(cx, cy + 3.2, rz, RH + 1.3, 0, 0, 1.4, 7.5, segLen, [.42, .45, .5], 0, yw);
     pbox(cx, cy + 3.2, rz, -RH - 1.3, 0, 0, 1.4, 7.5, segLen, [.42, .45, .5], 0, yw);
@@ -90,13 +116,14 @@ function drawHighwaySlice(cx, cy, rz, sp, yw, segLen, alt, env, hasLeftExit, has
   if (!hasRightExit) { pbox(cx, cy + .45, rz, -RH - .55, 0, 0, 1.1, 1.2, segLen, bCol, sp, yw); if (alt) pbox(cx, cy + 1.1, rz, -RH - .55, 0, 0, .3, .2, 2.2, [.98, .65, .1], sp, yw, 0, .6); }
 }
 
-function drawSmoothRampSegment(rx, ry, rz, sp, rYaw, segLen, alt, env, hasInnerWall, hasOuterWall, showChev, wScale = 1, showLeftEdge = true, showRightEdge = true, hasDeck = true, hasViaduct = true) {
+function drawSmoothRampSegment(rx, ry, rz, sp, rYaw, segLen, alt, env, hasInnerWall, hasOuterWall, showChev, wScale = 1, showLeftEdge = true, showRightEdge = true, hasDeck = true, hasViaduct = true, seg = null) {
   const rw = RH * wScale;
   if (hasDeck) {
     if (ry > .5 && hasViaduct) {
       box(rx, ry - 1.4, rz, rw * 2 + 2.2, 2.2, segLen, [.42, .45, .5], sp, rYaw);
-      if (alt) box(rx, (ry - 6.5) * .5, rz, 2.2, ry + 6.5, 2.2, [.36, .39, .44], 0, rYaw);
+      if (alt && !isOverRoad(rx, ry, rz, seg)) box(rx, (ry - 6.5) * .5, rz, 2.2, ry + 6.5, 2.2, [.36, .39, .44], 0, rYaw);
     }
+
     box(rx, ry - .25, rz, rw * 2, .5, segLen, alt ? [.16, .18, .23] : [.19, .21, .27], sp, rYaw);
   }
   if (showRightEdge) pbox(rx, ry + .03, rz, -rw + .85, 0, 0, .32, .08, segLen, [.96, .78, .12], sp, rYaw, 0, .15);
@@ -204,14 +231,17 @@ const envGround = (env, tod) => {
   return lerp3(d, n, tod);
 };
 
+let smoothHillRise = 0;
+
 function renderScene() {
   const rt = st ? ROUTES[st.route] : ROUTES[0];
   const prt = st ? ROUTES[st.prevRoute] : ROUTES[0];
-  const nrt = st ? ROUTES[st.nextRoute] : ROUTES[1];
   const tBlend = st ? st.sceneryBlend : 1;
   const activeEnv = tBlend > 0.5 ? rt.env : prt.env;
+  const prtFog = prt.env === 'tunnel' ? .000014 : .0000026;
+  const rtFog = rt.env === 'tunnel' ? .000014 : .0000026;
+  const blendedFog = prtFog + (rtFog - prtFog) * tBlend;
   const tod = st ? st.tod : 0;
-  const camS = st ? st.s : 0;
   const camLat = st ? st.lat : 0;
   const camY = st ? st.y : 0;
 
@@ -219,10 +249,9 @@ function renderScene() {
   gl.clearColor(sky[0], sky[1], sky[2], 1);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-  const p0 = roadPose(camS);
- const velAngle = st ? Math.atan2(st.vlat, Math.max(15, st.speed * 0.54)) : 0;
-const carHeading = p0.theta + velAngle + (st ? st.steer * 0.18 : 0);
-  // Screen-Left (+lat) is +X when theta=0; rotating +X by ry=theta gives (cos(theta), -sin(theta))
+  const p0 = st ? sampleSeg(st.seg, st.segS) : { x: 0, y: 0, z: 0, theta: 0 };
+  const velAngle = st ? Math.atan2(st.vlat, Math.max(15, st.speed * 0.54)) : 0;
+  const carHeading = p0.theta + velAngle + (st ? st.steer * 0.18 : 0);
   const leftX = Math.cos(p0.theta), leftZ = -Math.sin(p0.theta);
 
   const carWX = p0.x + leftX * camLat;
@@ -230,7 +259,12 @@ const carHeading = p0.theta + velAngle + (st ? st.steer * 0.18 : 0);
 
   const camYaw = st ? st.camTheta : p0.theta;
   const cFwdX = Math.sin(camYaw), cFwdZ = Math.cos(camYaw);
-  const hillRise = roadPose(camS + 26).y - p0.y;
+
+  const pAhead = st ? advanceAlongGraph(st.seg, st.segS, camLat, 26) : null;
+  const rawHillRise = pAhead ? (sampleSeg(pAhead.seg, pAhead.segS).y - p0.y) : 0;
+  smoothHillRise += (rawHillRise - smoothHillRise) * 0.12;
+  const hillRise = smoothHillRise;
+
   const proj = persp(62 * Math.PI / 180, cv.width / Math.max(1, cv.height), .5, 1300);
   const eyeH = (camIdx ? 10 : 5.5) - hillRise * .18, eyeD = camIdx ? 16.2 : 12.2;
 
@@ -241,129 +275,142 @@ const carHeading = p0.theta + velAngle + (st ? st.steer * 0.18 : 0);
   gl.uniformMatrix4fv(uP, false, proj); gl.uniformMatrix4fv(uV, false, view);
   gl.uniform3fv(uL, [.45, .85, -.3]); gl.uniform3fv(uF, sky);
   gl.uniform3fv(uCam, eye);
-  gl.uniform1f(uFD, activeEnv === 'tunnel' ? .000014 : .0000026);
+  gl.uniform1f(uFD, blendedFog);
 
   box(carWX, -6.5, carWZ, 2800, 1, 2800, lerp3(envGround(prt.env, tod), envGround(rt.env, tod), tBlend));
 
-  const step = 4.5, sIdx = Math.floor(camS / step) - 8;
-  for (let i = 0; i < 152; i++) {
-    const idx = sIdx + i, ws = idx * step;
-    const pose = roadPose(ws);
-    const alt = Math.abs(idx) % 2 === 0;
-    const sp = -roadSlope(ws);
-    const segLen = step * 1.48;
-    const hasExit = st && st.exitOpen && !st.onRampBranch && (ws >= st.nextExit - 285) && (ws <= st.nextExit);
-    const overUnderpass = st && st.ups.some(u => Math.abs(u.s - ws) < 14);
+  // Render all connected segments in the open-world road graph within draw distance
+  for (const seg of roadSegments) {
+    const segEnv = ROUTES[seg.routeIdx].env;
+    const isCurrentOrPrev = !st || seg.routeIdx === st.route || seg.routeIdx === st.prevRoute;
+    const segLen = SEG_STEP * 1.48;
 
-    // hasLeftExit corresponds to +X (+lat, exitDir > 0), hasRightExit corresponds to -X (-lat, exitDir < 0)
-    drawHighwaySlice(pose.x, pose.y, pose.z, sp, pose.theta, segLen, alt, activeEnv, hasExit && st.exitDir > 0, hasExit && st.exitDir < 0, overUnderpass);
+    for (let i = 0; i < seg.pts.length - 1; i++) {
+      const pt = seg.pts[i];
+      const dx = pt.x - carWX, dz = pt.z - carWZ;
+      if (dx * dx + dz * dz > 720 * 720) continue;
 
-    if (Math.abs(idx) % 8 === 0) {
-      if (tBlend < 0.98) drawSceneryProp(pose.x, pose.y, pose.z, pose.theta, prt.env, tod, alt, 1 - tBlend);
-      if (tBlend > 0.02) drawSceneryProp(pose.x, pose.y, pose.z, pose.theta, rt.env, tod, alt, tBlend);
-    }
-  }
+      const ws = i * SEG_STEP;
+      const alt = i % 2 === 0;
+      const sp = -segSlope(seg, ws);
 
-  if (st && st.exitOpen && !st.onRampBranch) {
-    const d = st.exitDir; // +1 = Left (+X), -1 = Right (-X)
-    const R = 175.0;
-    const startS = st.nextExit - R;
-    const nSeg = 96;
-    const dTheta = (Math.PI * 0.5) / nSeg;
-    const segLen = (R * dTheta) * 1.48;
-    const pStart = roadPose(startS);
-    const fwdSX = Math.sin(pStart.theta), fwdSZ = Math.cos(pStart.theta);
-    const lftSX = Math.cos(pStart.theta), lftSZ = -Math.sin(pStart.theta);
-    const targetDeckY = roadPose(st.nextExit).y + st.exitTargetY;
+      // Open the outer guardrail where an exit branch splits off this segment
+      let hasLeftExit = false, hasRightExit = false;
+      for (const br of seg.branches) {
+        if (ws >= br.startDist - 105 && ws <= br.startDist + 175) {
+          if (br.dir > 0) hasLeftExit = true;
+          else hasRightExit = true;
+        }
+      }
 
-    const apronLen = 100, apronSteps = 32;
-    for (let j = 0; j < apronSteps; j++) {
-      const p = j / (apronSteps - 1);
-      const spP = p * p * (3 - 2 * p);
-      const ws = startS - apronLen + p * apronLen;
-      const pose = roadPose(ws);
-      const lX = Math.cos(pose.theta), lZ = -Math.sin(pose.theta);
-      const innerEdge = d * (RH * (0.55 + 0.45 * spP));
-      const outerEdge = d * (RH + spP * (RH * 2.0));
-      const lat = (innerEdge + outerEdge) * 0.5;
-      const wScale = Math.abs(outerEdge - innerEdge) / (RH * 2);
-      const hasOuterBarrier = p > 0.18;
-      drawSmoothRampSegment(pose.x + lX * lat, pose.y, pose.z + lZ * lat, -roadSlope(ws), pose.theta, 5.4, j % 2 === 0, nrt.env, d < 0 && hasOuterBarrier, d > 0 && hasOuterBarrier, j % 3 === 0, wScale, d > 0, d < 0, true, true);
-    }
+        if (seg.kind === 'ramp') {
+        const d = seg.exitDir;
+        const nearStart = ws < 24;
+        const nearEnd = ws > seg.len - 24;
+        const leftB = d > 0 ? !nearEnd : !nearStart;
+        const rightB = d < 0 ? !nearEnd : !nearStart;
+        drawSmoothRampSegment(pt.x, pt.y, pt.z, sp, pt.theta, segLen, alt, segEnv, rightB, leftB, i % 3 === 0, 1, leftB, rightB, true, !nearEnd, seg);
+      } else {
+        drawHighwaySlice(pt.x, pt.y, pt.z, sp, pt.theta, segLen, alt, segEnv, hasLeftExit, hasRightExit, false, seg);
 
-    const joinS = st.nextExit - RH;
-    const thJoin = Math.asin(Math.max(0.01, Math.min(1, (joinS - startS) / R)));
-    for (let j = 0; j <= nSeg; j++) {
-      const th = j * dTheta;
-      const localFwd = R * Math.sin(th);
-      const localLat = d * (RH * 2 + R * (1 - Math.cos(th)));
-      const wx = pStart.x + fwdSX * localFwd + lftSX * localLat;
-      const wz = pStart.z + fwdSZ * localFwd + lftSZ * localLat;
 
-      const u = Math.min(1, th / thJoin);
-      const smoothU = u * u * (3 - 2 * u);
-      const wy = pStart.y + smoothU * (targetDeckY - pStart.y);
-      const rYaw = pStart.theta + d * th;
+        // Draw tapering exit apron right before each branch on this highway
+        for (const br of seg.branches) {
+          if (ws >= br.startDist - 100 && ws <= br.startDist) {
+            const p = (ws - (br.startDist - 100)) / 100;
+            const spP = p * p * (3 - 2 * p);
+            const lX = Math.cos(pt.theta), lZ = -Math.sin(pt.theta);
+            const innerEdge = br.dir * (RH * (0.55 + 0.45 * spP));
+            const outerEdge = br.dir * (RH + spP * (RH * 2.0));
+            const lat = (innerEdge + outerEdge) * 0.5;
+            const wScale = Math.abs(outerEdge - innerEdge) / (RH * 2);
+            const hasOuterBarrier = p > 0.18;
+            drawSmoothRampSegment(pt.x + lX * lat, pt.y, pt.z + lZ * lat, sp, pt.theta, segLen, alt, ROUTES[br.seg.routeIdx].env, br.dir < 0 && hasOuterBarrier, br.dir > 0 && hasOuterBarrier, i % 3 === 0, wScale, br.dir > 0, br.dir < 0, true, true);
+          }
+        }
+      }
 
-      const nextTh = Math.min(Math.PI * 0.5, th + dTheta);
-      const nextU = Math.min(1, nextTh / thJoin);
-      const nextY = pStart.y + (nextU * nextU * (3 - 2 * nextU)) * (targetDeckY - pStart.y);
-      const rSlope = -Math.atan2(nextY - wy, R * dTheta);
+            if (i % 8 === 0 && seg.kind === 'highway') {
+        const lX = Math.cos(pt.theta), lZ = -Math.sin(pt.theta);
+        const treeLeftClear = !isNearAnyRoad(pt.x + lX * (RH + 14), pt.z + lZ * (RH + 14), RH + 5);
+        const treeRightClear = !isNearAnyRoad(pt.x - lX * (RH + 14), pt.z - lZ * (RH + 14), RH + 5);
+        if (treeLeftClear && treeRightClear && !isOverRoad(pt.x, pt.y + 8, pt.z, seg)) {
+                   drawSceneryProp(pt.x, pt.y, pt.z, pt.theta, segEnv, tod, alt, 1.0);
+        }
+      }
 
-      const insideCrossRoad = localFwd > (joinS - startS) - 0.5;
-      const showInnerB = j > 5 && !insideCrossRoad;
-      const showOuterB = j > 5 && (localFwd <= R + RH);
-      const leftB = d > 0 ? showOuterB : showInnerB;
-      const rightB = d < 0 ? showOuterB : showInnerB;
-      const deckBias = insideCrossRoad ? -0.025 : 0.0;
-
-      drawSmoothRampSegment(wx, wy + deckBias, wz, rSlope, rYaw, segLen, j % 2 === 0, nrt.env, rightB, leftB, j % 3 === 0 && !insideCrossRoad, 1, leftB, rightB, true, !insideCrossRoad);
     }
 
-    const pSign = roadPose(st.nextExit - 285);
-    const sLftX = Math.cos(pSign.theta), sLftZ = -Math.sin(pSign.theta);
-    const sFwdX = Math.sin(pSign.theta), sFwdZ = Math.cos(pSign.theta);
-    const bx = pSign.x + sLftX * (d * 4.8) - sFwdX * 0.35, bz = pSign.z + sLftZ * (d * 4.8) - sFwdZ * 0.35;
-    box(pSign.x - sLftX * (RH + 1.2), pSign.y + 5.5, pSign.z - sLftZ * (RH + 1.2), .8, 11.5, .8, [.62, .66, .72], 0, pSign.theta);
-    box(pSign.x + sLftX * (RH + 1.2), pSign.y + 5.5, pSign.z + sLftZ * (RH + 1.2), .8, 11.5, .8, [.62, .66, .72], 0, pSign.theta);
-    box(pSign.x, pSign.y + 10.6, pSign.z, RH * 2 + 3.2, .6, .6, [.62, .66, .72], 0, pSign.theta);
-    box(bx, pSign.y + 9.6, bz, 8.8, 3.4, .45, nrt.signCol, 0, pSign.theta, 0, .25);
-    box(bx, pSign.y + 11.2, bz, 9, .22, .5, [.98, .98, 1], 0, pSign.theta, 0, .4);
-    box(bx, pSign.y + 8, bz, 9, .22, .5, [.98, .98, 1], 0, pSign.theta, 0, .4);
-
-    const pExit = roadPose(st.nextExit);
-    const cosHit = Math.sqrt(Math.max(0, 1 - Math.pow((joinS - startS) / R, 2)));
-    const hitLat = d * (RH * 2 + R * (1 - cosHit));
-    drawCrossRoad(pExit.x, targetDeckY, pExit.z, 2200, st.exitCarX, st.exitTargetY < 0, pExit.theta, hitLat, 26.0);
+    // Draw overhead highway exit gantries before each branch
+    for (const br of seg.branches) {
+      const signS = Math.max(10, br.startDist - 110);
+      const pSign = sampleSeg(seg, signS);
+      if (Math.hypot(pSign.x - carWX, pSign.z - carWZ) < 700) {
+        const nr = ROUTES[br.seg.routeIdx];
+        const sLftX = Math.cos(pSign.theta), sLftZ = -Math.sin(pSign.theta);
+        const sFwdX = Math.sin(pSign.theta), sFwdZ = Math.cos(pSign.theta);
+        const bx = pSign.x + sLftX * (br.dir * 4.8) - sFwdX * 0.35, bz = pSign.z + sLftZ * (br.dir * 4.8) - sFwdZ * 0.35;
+        box(pSign.x - sLftX * (RH + 1.2), pSign.y + 5.5, pSign.z - sLftZ * (RH + 1.2), .8, 11.5, .8, [.62, .66, .72], 0, pSign.theta);
+        box(pSign.x + sLftX * (RH + 1.2), pSign.y + 5.5, pSign.z + sLftZ * (RH + 1.2), .8, 11.5, .8, [.62, .66, .72], 0, pSign.theta);
+        box(pSign.x, pSign.y + 10.6, pSign.z, RH * 2 + 3.2, .6, .6, [.62, .66, .72], 0, pSign.theta);
+        box(bx, pSign.y + 9.6, bz, 8.8, 3.4, .45, nr.signCol, 0, pSign.theta, 0, .25);
+        box(bx, pSign.y + 11.2, bz, 9, .22, .5, [.98, .98, 1], 0, pSign.theta, 0, .4);
+        box(bx, pSign.y + 8, bz, 9, .22, .5, [.98, .98, 1], 0, pSign.theta, 0, .4);
+      }
+    }
   }
 
   if (st) {
-    for (const op of st.ops) {
-      const p = roadPose(op.s);
-      drawCrossRoad(p.x, p.y + 12.0, p.z, 1800, op.carX, false, p.theta);
-    }
-    for (const up of st.ups) {
-      const p = roadPose(up.s);
-      drawCrossRoad(p.x, -5.75, p.z, 1800, up.carX, true, p.theta);
+    for (const pad of st.pads) {
+      const p = sampleSeg(pad.seg, pad.segS), lX = Math.cos(p.theta), lZ = -Math.sin(p.theta);
+      box(p.x + lX * pad.lat, p.y + .12, p.z + lZ * pad.lat, 3.4, .2, 5.5, [.05, .92, .82], -segSlope(pad.seg, pad.segS), p.theta, 0, .65);
     }
 
-    for (const pad of st.pads) {
-      const p = roadPose(pad.s), lX = Math.cos(p.theta), lZ = -Math.sin(p.theta);
-      box(p.x + lX * pad.lat, p.y + .12, p.z + lZ * pad.lat, 3.4, .2, 5.5, [.05, .92, .82], -roadSlope(pad.s), p.theta, 0, .65);
-    }
+        const drawCop = (wx, wy, wz, yaw, fl) => {
+      box(wx, wy + 1, wz, 2.6, 1.8, 5.8, [.12, .22, .38], 0, yaw);
+      box(wx, wy + 1.9, wz, 2.1, .3, 2.6, [.95, .96, .98], 0, yaw);
+      const lX = Math.cos(yaw), lZ = -Math.sin(yaw);
+      box(wx - lX * .55, wy + 2.15, wz - lZ * .55, .75, .35, .8, fl ? [1, .1, .1] : [.1, .4, 1], 0, yaw, 0, .95);
+      box(wx + lX * .55, wy + 2.15, wz + lZ * .55, .75, .35, .8, fl ? [.1, .4, 1] : [1, .1, .1], 0, yaw, 0, .95);
+    };
 
     for (const h of st.hazards) {
-      const p = roadPose(h.s), lX = Math.cos(p.theta), lZ = -Math.sin(p.theta);
-      const hx = p.x + lX * h.lat, hz = p.z + lZ * h.lat, cy = p.y, tp = -roadSlope(h.s) * 1.4, yw = p.theta;
-      if (h.kind === 'stopped_bus') drawBus(hx, cy, hz, 3.1, 14.2, tp, yw, true);
-      else if (h.kind === 'flipped_semi') { box(hx, cy + 1.6, hz, h.w, h.h, 3.6, [.85, .16, .16], 0, yw, .12); }
-      else if (h.kind === 'pileup') { box(hx - lX * 1.1, cy + 1, hz - lZ * 1.1, 2.6, 1.8, 5.5, [.96, .5, .05], 0, yw + .35); box(hx + lX * 1.2, cy + 1, hz + lZ * 1.2, 2.5, 1.7, 5.2, [.22, .52, .98], 0, yw - .45); }
-      else { box(hx, cy + 1, hz, 2.6, 1.8, 5.8, [.12, .22, .38], 0, yw); const fl = Math.floor(Date.now() / 130) % 2 === 0; box(hx - lX * .5, cy + 2.1, hz - lZ * .5, .7, .35, .8, fl ? [1, .1, .1] : [.1, .4, 1], 0, yw, 0, .9); box(hx + lX * .5, cy + 2.1, hz + lZ * .5, .7, .35, .8, fl ? [.1, .4, 1] : [1, .1, .1], 0, yw, 0, .9); }
+      const p = sampleSeg(h.seg, h.segS), lX = Math.cos(p.theta), lZ = -Math.sin(p.theta);
+      const fX = Math.sin(p.theta), fZ = Math.cos(p.theta);
+      const hx = p.x + lX * h.lat, hz = p.z + lZ * h.lat, cy = p.y, tp = -segSlope(h.seg, h.segS) * 1.4, yw = p.theta;
+      const fl = Math.floor(Date.now() / 130) % 2 === 0;
+
+      if (h.kind === 'stopped_bus') {
+        drawBus(hx, cy, hz, 3.1, 14.2, tp, yw, true);
+      } else if (h.kind === 'flipped_semi' || h.kind === 'pileup') {
+        // Core wreckage (either overturned semi trailer or multi-car pileup)
+        if (h.kind === 'flipped_semi') {
+          box(hx, cy + 1.6, hz, h.w, h.h, 3.8, [.85, .16, .16], 0, yw + .08, .18);
+          box(hx + lX * 4.2, cy + 1.2, hz + lZ * 4.2, 3.2, 2.4, 3.4, [.95, .96, .98], 0, yw - .25, .1);
+        } else {
+          box(hx - lX * 2.4, cy + 1, hz - lZ * 2.4, 2.7, 1.8, 5.6, [.96, .5, .05], 0, yw + .42);
+          box(hx + lX * 1.8, cy + 1, hz + lZ * 1.8, 2.6, 1.7, 5.4, [.22, .52, .98], 0, yw - .55);
+          box(hx, cy + 1.2, hz + fZ * 1.2, 2.8, 1.9, 5.2, [.92, .18, .22], 0, yw + 1.2, .15);
+        }
+
+        // Flanking police cruisers with flashing red/blue lights
+        drawCop(hx - lX * 3.8 - fX * 8.5, cy, hz - lZ * 3.8 - fZ * 8.5, yw + 0.35, fl);
+        drawCop(hx + lX * 3.8 + fX * 7.5, cy, hz + lZ * 3.8 + fZ * 7.5, yw - 0.4, !fl);
+
+        // Stalled civilian cars stopped behind the wreck (leaving gapLat open if !hasRamp)
+        const stallLat = h.hasRamp ? -h.lat : -h.gapLat * 0.4;
+        box(p.x + lX * stallLat - fX * 16, cy + .95, p.z + lZ * stallLat - fZ * 16, 2.5, 1.8, 6.0, [.04, .84, .62], tp, yw + .08);
+        box(p.x + lX * (stallLat * 0.6) - fX * 26, cy + .95, p.z + lZ * (stallLat * 0.6) - fZ * 26, 2.5, 1.8, 6.0, [.52, .22, .92], tp, yw - .05);
+      } else {
+        drawCop(hx, cy, hz, yw, fl);
+      }
     }
 
+
+
     for (const t of st.traffic) {
-      const p = roadPose(t.s), lX = Math.cos(p.theta), lZ = -Math.sin(p.theta);
-      const tx = p.x + lX * t.lat, tz = p.z + lZ * t.lat, cy = p.y, tp = -roadSlope(t.s) * 1.4, yw = p.theta;
+      const p = sampleSeg(t.seg, t.segS), lX = Math.cos(p.theta), lZ = -Math.sin(p.theta);
+      const tx = p.x + lX * t.lat, tz = p.z + lZ * t.lat, cy = p.y, tp = -segSlope(t.seg, t.segS) * 1.4, yw = p.theta;
       if (t.kind === 'school_bus') drawBus(tx, cy, tz, t.w, t.len, tp, yw, false);
       else {
         pbox(tx, cy + t.h * .5, tz, 0, 0, 0, t.w, t.h, t.len, t.col, tp, yw);
